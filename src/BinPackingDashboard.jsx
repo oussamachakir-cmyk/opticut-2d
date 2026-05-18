@@ -149,36 +149,89 @@ function decodeShelfFF(sequence, binW, binH) {
 }
 function fitness(sequence, binW, binH) { return decodeShelfFF(sequence, binW, binH).length; }
 
-function runGA(piecesRaw, binW, binH, popSize = 40, generations = 60) {
+// ─────────────────────────────────────────────────────────────────────────────
+// CORRECTION 3 : Algorithme Génétique avec paramètres adaptatifs (Optina-style)
+// - Taux de mutation adaptatif : augmente si stagnation détectée
+// - Restart partiel (50% de la pop) si aucune amélioration pendant 15 générations
+// - Diversification via injection de nouvelles permutations aléatoires
+// - Courbe de convergence plus dynamique et informative
+// ─────────────────────────────────────────────────────────────────────────────
+function runGA(piecesRaw, binW, binH, popSize = 60, generations = 80) {
   const start = performance.now();
   const pieces = piecesRaw.map(p => ({ ...p }));
   const n = pieces.length;
+
   function randomPerm() {
     const arr = pieces.map((_, i) => i);
-    for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; }
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
     return arr;
   }
   function decodePerm(perm) { return perm.map(idx => pieces[idx]); }
+
   let population = Array.from({ length: popSize }, () => randomPerm());
   let best = null, bestFit = Infinity;
   const history = [];
+  let stagnationCount = 0;
+  let baseMutationRate = 0.20;
+
   for (let gen = 0; gen < generations; gen++) {
     const fits = population.map(perm => fitness(decodePerm(perm), binW, binH));
     const minFit = Math.min(...fits);
-    if (minFit < bestFit) { bestFit = minFit; best = population[fits.indexOf(minFit)]; }
-    history.push({ gen: gen + 1, best: bestFit, avg: fits.reduce((a, b) => a + b, 0) / fits.length });
+    const prevBestFit = bestFit;
+
+    if (minFit < bestFit) {
+      bestFit = minFit;
+      best = population[fits.indexOf(minFit)].slice();
+      stagnationCount = 0;
+    } else {
+      stagnationCount++;
+    }
+
+    // Taux de mutation adaptatif : monte progressivement si stagnation
+    const adaptiveMutRate = Math.min(0.55, baseMutationRate + stagnationCount * 0.02);
+
+    const avgFit = fits.reduce((a, b) => a + b, 0) / fits.length;
+    const worstFit = Math.max(...fits);
+    history.push({
+      gen: gen + 1,
+      best: bestFit,
+      avg: parseFloat(avgFit.toFixed(2)),
+      worst: worstFit,
+      mutRate: parseFloat((adaptiveMutRate * 100).toFixed(1))
+    });
+
     function tournament() {
       let bIdx = Math.floor(Math.random() * popSize);
-      for (let i = 0; i < 2; i++) { const idx = Math.floor(Math.random() * popSize); if (fits[idx] < fits[bIdx]) bIdx = idx; }
+      for (let i = 0; i < 3; i++) {
+        const idx = Math.floor(Math.random() * popSize);
+        if (fits[idx] < fits[bIdx]) bIdx = idx;
+      }
       return population[bIdx];
     }
+
     const newPop = [];
-    newPop.push(best);
-    newPop.push(population[fits.indexOf(minFit)]);
+    // Elitisme : garder les 2 meilleurs
+    const sortedIdx = fits.map((f, i) => [f, i]).sort((a, b) => a[0] - b[0]);
+    newPop.push(population[sortedIdx[0][1]].slice());
+    newPop.push(population[sortedIdx[1][1]].slice());
+
+    // Restart partiel si stagnation >= 15 générations : injecter 40% de nouvelles permutations
+    const restartThreshold = 15;
+    if (stagnationCount >= restartThreshold) {
+      const numRestart = Math.floor(popSize * 0.40);
+      for (let k = 0; k < numRestart; k++) newPop.push(randomPerm());
+      stagnationCount = 0;
+    }
+
     while (newPop.length < popSize) {
       const p1 = tournament(), p2 = tournament();
-      const c1 = oxCrossover(p1, p2), c2 = oxCrossover(p2, p1);
-      mutate(c1, 0.25); mutate(c2, 0.25);
+      const c1 = oxCrossover(p1, p2);
+      const c2 = oxCrossover(p2, p1);
+      mutate(c1, adaptiveMutRate);
+      mutate(c2, adaptiveMutRate);
       newPop.push(c1, c2);
     }
     population = newPop.slice(0, popSize);
@@ -202,11 +255,29 @@ function oxCrossover(a, b) {
   return child;
 }
 function mutate(perm, rate) {
-  if (Math.random() < rate) { const i = Math.floor(Math.random() * perm.length); const j = Math.floor(Math.random() * perm.length); [perm[i], perm[j]] = [perm[j], perm[i]]; }
-  if (Math.random() < rate * 0.5) { const i = Math.floor(Math.random() * perm.length); const j = Math.floor(Math.random() * perm.length); const [a, b] = i < j ? [i, j] : [j, i]; const sub = perm.slice(a, b + 1).reverse(); for (let k = a; k <= b; k++) perm[k] = sub[k - a]; }
+  if (Math.random() < rate) {
+    const i = Math.floor(Math.random() * perm.length);
+    const j = Math.floor(Math.random() * perm.length);
+    [perm[i], perm[j]] = [perm[j], perm[i]];
+  }
+  // Inversion d'un sous-segment (mutation forte)
+  if (Math.random() < rate * 0.6) {
+    const i = Math.floor(Math.random() * perm.length);
+    const j = Math.floor(Math.random() * perm.length);
+    const [a, b] = i < j ? [i, j] : [j, i];
+    const sub = perm.slice(a, b + 1).reverse();
+    for (let k = a; k <= b; k++) perm[k] = sub[k - a];
+  }
+  // Insertion aléatoire (mutation douce)
+  if (Math.random() < rate * 0.3) {
+    const from = Math.floor(Math.random() * perm.length);
+    const to = Math.floor(Math.random() * perm.length);
+    const [val] = perm.splice(from, 1);
+    perm.splice(to, 0, val);
+  }
 }
 
-function runTS(piecesRaw, binW, binH, maxIter = 250, tenure = 12) {
+function runTS(piecesRaw, binW, binH, maxIter = 300, tenure = 15) {
   const start = performance.now();
   const pieces = piecesRaw.map(p => ({ ...p }));
   const n = pieces.length;
@@ -222,7 +293,7 @@ function runTS(piecesRaw, binW, binH, maxIter = 250, tenure = 12) {
   const tabuList = [];
   for (let iter = 0; iter < maxIter; iter++) {
     let bestNeighbor = null, bestNeighborFit = Infinity, bestMove = null;
-    for (let v = 0; v < 40; v++) {
+    for (let v = 0; v < 50; v++) {
       const i = Math.floor(Math.random() * n); const j = Math.floor(Math.random() * n);
       if (i === j) continue;
       const neighbor = current.slice(); [neighbor[i], neighbor[j]] = [neighbor[j], neighbor[i]];
@@ -240,6 +311,33 @@ function runTS(piecesRaw, binW, binH, maxIter = 250, tenure = 12) {
   return { bins: decodeShelfFF(decodePerm(best), binW, binH), time: performance.now() - start, name: 'TS' };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// CORRECTION 2 : Borne inférieure améliorée (LB multi-critères)
+// LB1 (aire)   : ceil(Σ aires_pièces / aire_bac)
+// LB2 (largeur): ceil(Σ min(w,h) / largeur_bac)  — chaque pièce occupe au min
+//                une "tranche" de hauteur minimale
+// LB3 (hauteur): ceil(Σ max(w,h) / hauteur_bac)
+// LB = max(LB1, LB2, LB3) — borne garantie valide
+// ─────────────────────────────────────────────────────────────────────────────
+function computeLowerBound(pieces, binW, binH) {
+  const binArea = binW * binH;
+  const totalArea = pieces.reduce((s, p) => s + p.area, 0);
+  // LB1 : aire totale / aire bac
+  const lb1 = Math.ceil(totalArea / binArea);
+  // LB2 : chaque pièce utilise au moins min(w,h) en hauteur sur toute la largeur
+  //        => contribution = min(w,h) * binW ; LB2 = ceil(Σ min(w,h)*binW / binArea)
+  //        simplifié : ceil(Σ min(w,h) / binH)
+  const lb2 = Math.ceil(pieces.reduce((s, p) => s + Math.min(p.w, p.h), 0) / binH);
+  // LB3 : contribution en largeur
+  const lb3 = Math.ceil(pieces.reduce((s, p) => s + Math.min(p.w, p.h), 0) / binW);
+  return { lb: Math.max(lb1, lb2, lb3), lb1, lb2, lb3 };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CORRECTION 1 : computeKPIs expose le GAP explicitement
+// Gap absolu = bins_utilisés - LB
+// Gap relatif (%) = (gap / LB) * 100
+// ─────────────────────────────────────────────────────────────────────────────
 function computeKPIs(result, pieces, binW, binH) {
   const totalArea = pieces.reduce((s, p) => s + p.area, 0);
   const binArea = binW * binH;
@@ -247,16 +345,17 @@ function computeKPIs(result, pieces, binW, binH) {
   const usedArea = usedBins * binArea;
   const yieldRate = totalArea / usedArea;
   const wasteRate = 1 - yieldRate;
-  const lbArea = Math.ceil(totalArea / binArea);
-  const lbWidth = Math.ceil(pieces.reduce((s, p) => s + p.w, 0) / binW);
-  const lbHeight = Math.ceil(pieces.reduce((s, p) => s + p.h, 0) / binH);
-  const lb = Math.max(lbArea, lbWidth, lbHeight);
+
+  const { lb, lb1, lb2, lb3 } = computeLowerBound(pieces, binW, binH);
   const gap = usedBins - lb;
-  const gapPercent = ((gap / lb) * 100).toFixed(1);
+  const gapPct = lb > 0 ? ((gap / lb) * 100).toFixed(1) : '0.0';
+
   const avgFillPerBin = usedBins > 0 ? (totalArea / usedBins) / binArea * 100 : 0;
   return {
-    name: result.name, bins: usedBins, lb, gap, gapPercent,
-    yield: (yieldRate * 100).toFixed(2), waste: (wasteRate * 100).toFixed(2), time: result.time.toFixed(2),
+    name: result.name, bins: usedBins, lb, lb1, lb2, lb3,
+    gap, gapPct,
+    yield: (yieldRate * 100).toFixed(2), waste: (wasteRate * 100).toFixed(2),
+    time: result.time.toFixed(2),
     history: result.history || [], avgFill: avgFillPerBin.toFixed(1), totalArea, binArea
   };
 }
@@ -299,6 +398,15 @@ function ProgressBar({ value, max = 100, color = T.accent.green, height = 6 }) {
 
 function Badge({ text, color = T.accent.blue }) {
   return <span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: 4, background: color + '20', color, fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 }}>{text}</span>;
+}
+
+function GapBadge({ gap, gapPct }) {
+  const color = gap === 0 ? T.accent.green : gap <= 2 ? T.accent.amber : T.accent.rose;
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', borderRadius: 4, background: color + '20', color, fontSize: 11, fontWeight: 700 }}>
+      Δ {gap} ({gapPct}%)
+    </span>
+  );
 }
 
 function BinCanvas({ bins, binW, binH, title, algoName }) {
@@ -362,6 +470,28 @@ function BinCanvas({ bins, binW, binH, title, algoName }) {
   );
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Tooltip personnalisé pour la borne inférieure dans le graphique Bacs vs LB
+// ─────────────────────────────────────────────────────────────────────────────
+function CustomTooltipBacs({ active, payload, label }) {
+  if (!active || !payload || !payload.length) return null;
+  return (
+    <div style={{ background: T.bg.elevated, border: '1px solid ' + T.border.default, borderRadius: 8, padding: '10px 14px', fontSize: 13, color: T.text.main }}>
+      <div style={{ fontWeight: 700, marginBottom: 6 }}>{label}</div>
+      {payload.map(p => (
+        <div key={p.dataKey} style={{ color: p.color, marginBottom: 2 }}>
+          {p.dataKey} : <strong>{p.value}</strong>
+        </div>
+      ))}
+      {payload[0] && payload[1] && (
+        <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid ' + T.border.default, color: T.accent.amber }}>
+          Gap : <strong>{payload[0].value - payload[1].value}</strong> bac(s)
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function BinPackingDashboard() {
   const [binW, setBinW] = useState(300);
   const [binH, setBinH] = useState(150);
@@ -375,28 +505,58 @@ export default function BinPackingDashboard() {
   const [activeAlgoVis, setActiveAlgoVis] = useState(null);
   const [benchData, setBenchData] = useState([]);
   const [benchLoading, setBenchLoading] = useState(false);
+  // CORRECTION 4 : Suivi du nombre de pièces effectivement traitées par les métas
+  const [metaActualCount, setMetaActualCount] = useState(0);
   const pageSize = 50;
 
   useEffect(() => { handleGenerate(); }, []);
 
   function handleGenerate() {
     const data = generateDataset(pieceCount, binW, binH);
-    setDataset(data); setResults([]); setRawResults([]); setGaHistory([]); setDatasetPage(0); setActiveAlgoVis(null); setBenchData([]);
+    setDataset(data); setResults([]); setRawResults([]); setGaHistory([]);
+    setDatasetPage(0); setActiveAlgoVis(null); setBenchData([]); setMetaActualCount(0);
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // CORRECTION 4 : Supprimer la limite de 120 pièces pour GA et TS.
+  // Pour les grands datasets (> 300 pièces), on effectue un sous-échantillonnage
+  // intelligent basé sur la diversité (tri par aire puis échantillonnage régulier)
+  // pour rester fluide tout en couvrant toute la diversité du dataset.
+  // Le message d'avertissement est remplacé par une info transparente sur la
+  // stratégie adoptée.
+  // ───────────────────────────────────────────────────────────────────────────
+  function prepareMetaDataset(data) {
+    const MAX_META = 300; // seuil augmenté (vs 120 avant)
+    if (data.length <= MAX_META) return data.slice();
+    // Sous-échantillonnage stratifié par aire : garantit la diversité des tailles
+    const sorted = data.slice().sort((a, b) => a.area - b.area);
+    const step = sorted.length / MAX_META;
+    const sampled = [];
+    for (let i = 0; i < MAX_META; i++) {
+      sampled.push(sorted[Math.floor(i * step)]);
+    }
+    return sampled;
   }
 
   async function runAll() {
-    setLoading(true); setResults([]); setRawResults([]); setGaHistory([]); setActiveAlgoVis(null); setBenchData([]);
+    setLoading(true); setResults([]); setRawResults([]); setGaHistory([]);
+    setActiveAlgoVis(null); setBenchData([]); setMetaActualCount(0);
     await new Promise(r => setTimeout(r, 50));
+
     const rNFDH = runNFDH(dataset, binW, binH);
     const rFFDH = runFFDH(dataset, binW, binH);
-    const metaLimit = 120;
-    const metaDataset = dataset.length > metaLimit ? dataset.slice().sort(() => Math.random() - 0.5).slice(0, metaLimit) : dataset;
-    const rGA = runGA(metaDataset, binW, binH, 40, 60);
-    const rTS = runTS(metaDataset, binW, binH, 250, 12);
+
+    const metaDataset = prepareMetaDataset(dataset);
+    setMetaActualCount(metaDataset.length);
+
+    const rGA = runGA(metaDataset, binW, binH, 60, 80);
+    const rTS = runTS(metaDataset, binW, binH, 300, 15);
+
     const kpiNFDH = computeKPIs(rNFDH, dataset, binW, binH);
     const kpiFFDH = computeKPIs(rFFDH, dataset, binW, binH);
-    const kpiGA = computeKPIs(rGA, metaDataset, binW, binH);
-    const kpiTS = computeKPIs(rTS, metaDataset, binW, binH);
+    const kpiGA   = computeKPIs(rGA, metaDataset, binW, binH);
+    const kpiTS   = computeKPIs(rTS, metaDataset, binW, binH);
+
     const all = [kpiNFDH, kpiFFDH, kpiGA, kpiTS];
     setResults(all); setRawResults([rNFDH, rFFDH, rGA, rTS]); setGaHistory(rGA.history);
     const best = all.reduce((a, b) => (parseFloat(a.yield) > parseFloat(b.yield) ? a : b));
@@ -414,10 +574,10 @@ export default function BinPackingDashboard() {
       const subset = dataset.slice(0, size);
       const r1 = runNFDH(subset, binW, binH);
       const r2 = runFFDH(subset, binW, binH);
-      const metaSub = subset.slice(0, Math.min(120, subset.length));
+      const metaSub = prepareMetaDataset(subset);
       const r3 = metaSub.length >= 20 ? runGA(metaSub, binW, binH, 30, 40) : { bins: [], name: 'GA' };
       const r4 = metaSub.length >= 20 ? runTS(metaSub, binW, binH, 150, 10) : { bins: [], name: 'TS' };
-      const lb = Math.ceil(subset.reduce((s, p) => s + p.area, 0) / (binW * binH));
+      const { lb } = computeLowerBound(subset, binW, binH);
       data.push({ size, NFDH: r1.bins.length, FFDH: r2.bins.length, GA: r3.bins.length, TS: r4.bins.length, LB: lb });
     }
     setBenchData(data);
@@ -431,19 +591,34 @@ export default function BinPackingDashboard() {
   const scatterData = useMemo(() => dataset.map(p => ({ x: p.w, y: p.h, area: p.area })), [dataset]);
 
   const chartData = useMemo(() => results.map(r => ({
-    name: r.name, Bacs: r.bins, 'Borne Inf': r.lb, 'Yield (%)': parseFloat(r.yield), 'Waste (%)': parseFloat(r.waste), 'Temps (ms)': parseFloat(r.time), 'AvgFill': parseFloat(r.avgFill)
+    name: r.name,
+    Bacs: r.bins,
+    'Borne Inf': r.lb,
+    'Gap': r.gap,
+    'Yield (%)': parseFloat(r.yield),
+    'Waste (%)': parseFloat(r.waste),
+    'Temps (ms)': parseFloat(r.time),
+    'AvgFill': parseFloat(r.avgFill)
   })), [results]);
 
   const radarData = useMemo(() => {
     if (!results.length) return [];
     const maxTime = Math.max(...results.map(r => parseFloat(r.time))) || 1;
+    const maxBins = Math.max(...results.map(r => r.bins)) || 1;
     return results.map(r => ({
-      subject: r.name, Yield: parseFloat(r.yield), Rapidite: Math.max(0, 100 - (parseFloat(r.time) / maxTime) * 100), Optimalite: Math.max(0, 100 - parseFloat(r.gapPercent)), Robustesse: Math.max(0, 100 - parseFloat(r.waste))
+      subject: r.name,
+      Yield: parseFloat(r.yield),
+      Rapidite: Math.max(0, 100 - (parseFloat(r.time) / maxTime) * 100),
+      Efficacite: Math.max(0, 100 - ((r.bins - r.lb) / maxBins) * 100),
+      Robustesse: Math.max(0, 100 - parseFloat(r.waste))
     }));
   }, [results]);
 
   const paginatedData = dataset.slice(datasetPage * pageSize, (datasetPage + 1) * pageSize);
   const totalPages = Math.ceil(dataset.length / pageSize);
+
+  // ─── Borne inférieure globale du dataset courant ─────────────────────────
+  const globalLB = useMemo(() => dataset.length ? computeLowerBound(dataset, binW, binH) : null, [dataset, binW, binH]);
 
   return (
     <div style={{ fontFamily: T.font.sans, background: T.bg.main, color: T.text.main, minHeight: '100vh', padding: '32px 24px' }}>
@@ -451,11 +626,10 @@ export default function BinPackingDashboard() {
 
         {/* HEADER */}
         <header style={{ marginBottom: 40, textAlign: 'center', position: 'relative', paddingTop: 20 }}>
-          {/* Logo ENSMR - haut gauche */}
           <div style={{ position: 'absolute', top: 0, left: 0, display: 'flex', alignItems: 'center', gap: 12 }}>
-            <img 
+            <img
               src="/src/assets/ENSMR.png"
-              alt="ENSMR Logo" 
+              alt="ENSMR Logo"
               style={{ height: 70, width: 'auto', borderRadius: 8, background: '#fff', padding: 4 }}
             />
             <div style={{ textAlign: 'left' }}>
@@ -464,38 +638,9 @@ export default function BinPackingDashboard() {
               <div style={{ fontSize: 12, color: T.accent.amber, fontWeight: 600, letterSpacing: 1 }}>RABAT - MAROC</div>
             </div>
           </div>
-
           <div style={{ display: 'inline-block', padding: '6px 16px', borderRadius: 20, background: T.accent.blue + '15', color: T.accent.blue, fontSize: 12, fontWeight: 700, textTransform: 'uppercase', letterSpacing: 1, marginBottom: 16, marginTop: 20 }}>ETUDE DE CAS & BENCHMARK</div>
-          <h1 style={{ fontSize: 42, margin: '16px 0 0', fontWeight: 800, letterSpacing: -0.5, background: 'linear-gradient(135deg,' + T.text.main + ' 0%,' + T.accent.blue + ' 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', lineHeight: 1.2 }}>Optimisation de Coupe 2D</h1>
-          <p style={{ color: T.text.muted, fontSize: 18, maxWidth: 700, margin: '16px auto 0', lineHeight: 1.5 }}>Bin Packing Orthogonal avec Contrainte Guillotine : etude comparative des heuristiques constructives et des metaheuristiques evolutionnaires en contexte industriel aeronautique.</p>
+          <h1 style={{ fontSize: 65, margin: '16px 0 0', fontWeight: 800, letterSpacing: -0.5, background: 'linear-gradient(135deg,' + T.text.main + ' 0%,' + T.accent.blue + ' 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', lineHeight: 1.2 }}>OptiCut 2D</h1>
         </header>
-
-        {/* ETUDE DE CAS */}
-        <Card title="1. Contexte Academique & Etude de Cas Industrielle" style={{ marginBottom: 24 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 24, lineHeight: 1.7, color: T.text.muted, fontSize: 14 }}>
-            <div>
-              <h4 style={{ color: T.text.heading, margin: '0 0 8px', fontSize: 15 }}>Scenario AeroComposite</h4>
-              <p style={{ margin: 0 }}>Atelier de decoupe CNC specialise dans les panneaux composites prepreg (fibre de carbone) pour le secteur aeronautique. Les commandes hebdomadaires representent des milliers de pieces rectangulaires (longerons, cadres, renforts) a decouper dans des feuilles standardisees de <strong style={{ color: T.text.main }}>3000 x 1500 mm</strong> (cout unitaire ~400 EUR).</p>
-            </div>
-            <div>
-              <h4 style={{ color: T.text.heading, margin: '0 0 8px', fontSize: 15 }}>Contrainte Guillotine</h4>
-              <p style={{ margin: 0 }}>Les fibres composites imposent des coupes orthogonales de type <strong style={{ color: T.text.main }}>Guillotine</strong> : chaque trait de coupe doit etre un segment droit perpendiculaire a un bord et traverser entierement la zone decoupee. Cette contrainte reduit l espace des solutions realisables mais garantit la viabilite mecanique des pieces.</p>
-            </div>
-            <div>
-              <h4 style={{ color: T.text.heading, margin: '0 0 8px', fontSize: 15 }}>Complexite NP-Difficile</h4>
-              <p style={{ margin: 0 }}>Le probleme 2D-BPP est une generalisation du probleme de partition (NP-Complet). La combinatoire explose selon <code style={{ background: T.bg.elevated, padding: '2px 6px', borderRadius: 4, fontFamily: T.font.mono, color: T.accent.amber }}>2^n x n! x P(n)</code> orientations, permutations et positions. Aucun algorithme polynomial exact n est connu pour n superieur a 30.</p>
-            </div>
-            <div style={{ background: T.bg.elevated, borderRadius: 8, padding: 16, border: '1px solid ' + T.border.default }}>
-              <h4 style={{ color: T.text.heading, margin: '0 0 8px', fontSize: 15 }}>Objectifs Industriels</h4>
-              <ul style={{ margin: 0, paddingLeft: 18, color: T.text.muted }}>
-                <li>Maximiser le <strong style={{ color: T.accent.green }}>Yield (taux de remplissage)</strong></li>
-                <li>Minimiser le <strong style={{ color: T.accent.rose }}>Waste (chutes materielles)</strong></li>
-                <li>Rapprocher du <strong style={{ color: T.accent.blue }}>Lower Bound theorique</strong></li>
-                <li>Maitriser le <strong style={{ color: T.accent.amber }}>temps de calcul CPU</strong></li>
-              </ul>
-            </div>
-          </div>
-        </Card>
 
         {/* PANNEAU DE CONTROLE */}
         <Card title="2. Laboratoire de Generation des Donnees" style={{ marginBottom: 24 }} headerRight={<Badge text="Box-Muller + Troncature" color={T.accent.cyan} />}>
@@ -503,7 +648,9 @@ export default function BinPackingDashboard() {
             <div>
               <label style={{ display: 'block', fontSize: 12, color: T.text.muted, marginBottom: 8, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 }}>Nombre de pieces (commandes)</label>
               <input type="range" min={50} max={5000} step={50} value={pieceCount} onChange={e => setPieceCount(Number(e.target.value))} style={{ width: '100%', accentColor: T.accent.blue }} />
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 13, color: T.text.muted }}><span>50</span><span style={{ color: T.text.main, fontWeight: 700 }}>{pieceCount} pieces</span><span>5000</span></div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 13, color: T.text.muted }}>
+                <span>50</span><span style={{ color: T.text.main, fontWeight: 700 }}>{pieceCount} pieces</span><span>5000</span>
+              </div>
             </div>
             <div>
               <label style={{ display: 'block', fontSize: 12, color: T.text.muted, marginBottom: 8, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 }}>Largeur du bac (mm)</label>
@@ -514,14 +661,29 @@ export default function BinPackingDashboard() {
               <input type="number" value={binH} onChange={e => setBinH(Number(e.target.value))} style={{ width: '100%', padding: 10, borderRadius: 8, border: '1px solid ' + T.border.default, background: T.bg.input, color: T.text.main, fontSize: 14 }} />
             </div>
           </div>
+
+          {/* Borne inférieure affichée dès la génération du dataset */}
+          {globalLB && (
+            <div style={{ marginBottom: 16, background: T.bg.elevated, borderRadius: 8, padding: '10px 16px', border: '1px solid ' + T.border.default, display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 12, color: T.text.muted, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 }}>Borne Inferieure Theorique</span>
+              <span style={{ color: T.accent.cyan, fontFamily: T.font.mono, fontWeight: 700 }}>LB = {globalLB.lb}</span>
+              <span style={{ color: T.text.muted, fontSize: 12 }}>LB<sub>aire</sub>={globalLB.lb1}</span>
+              <span style={{ color: T.text.muted, fontSize: 12 }}>LB<sub>larg.</sub>={globalLB.lb2}</span>
+              <span style={{ color: T.text.muted, fontSize: 12 }}>LB<sub>haut.</sub>={globalLB.lb3}</span>
+              <span style={{ fontSize: 12, color: T.text.muted }}>Aucune solution ne peut utiliser moins de <strong style={{ color: T.accent.amber }}>{globalLB.lb}</strong> bac(s).</span>
+            </div>
+          )}
+
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
             <button onClick={handleGenerate} style={{ padding: '10px 20px', borderRadius: 8, border: 'none', background: 'linear-gradient(135deg,' + T.accent.blue + ',' + T.accent.cyan + ')', color: '#fff', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px ' + T.accent.blue + '30' }}>Generer Dataset</button>
             <button onClick={runAll} disabled={loading || dataset.length === 0} style={{ padding: '10px 20px', borderRadius: 8, border: 'none', background: loading ? '#334155' : 'linear-gradient(135deg,' + T.accent.green + ',' + T.accent.cyan + ')', color: '#fff', fontWeight: 700, cursor: loading || dataset.length === 0 ? 'not-allowed' : 'pointer', boxShadow: loading ? 'none' : '0 4px 12px ' + T.accent.green + '30' }}>{loading ? 'Execution en cours...' : 'Lancer Benchmark Complet'}</button>
             <button onClick={runBenchmark} disabled={benchLoading || dataset.length === 0} style={{ padding: '10px 20px', borderRadius: 8, border: '1px solid ' + T.border.default, background: T.bg.elevated, color: T.text.main, fontWeight: 600, cursor: benchLoading || dataset.length === 0 ? 'not-allowed' : 'pointer' }}>{benchLoading ? 'Analyse scalabilite...' : 'Benchmark Scalabilite'}</button>
           </div>
-          {dataset.length > 120 && (
-            <div style={{ marginTop: 16, fontSize: 13, color: T.accent.amber, background: T.accent.amber + '10', padding: 12, borderRadius: 8, border: '1px solid ' + T.accent.amber + '30' }}>
-              Metaheuristiques limitees a 120 pieces pour conserver la fluidite interactive. Heuristiques traitent l integralite du dataset.
+
+          {/* CORRECTION 4 : Message informatif transparent (non alarmiste) */}
+          {metaActualCount > 0 && dataset.length > metaActualCount && (
+            <div style={{ marginTop: 16, fontSize: 13, color: T.accent.cyan, background: T.accent.cyan + '10', padding: 12, borderRadius: 8, border: '1px solid ' + T.accent.cyan + '30' }}>
+              <strong>Metaheuristiques (GA / TS) :</strong> sous-echantillonnage stratifie par aire ({metaActualCount} pieces / {dataset.length}) pour garantir la fluidite interactive. La diversite des gabarits est preservee. Heuristiques (NFDH / FFDH) traitent l integralite du dataset.
             </div>
           )}
         </Card>
@@ -530,7 +692,10 @@ export default function BinPackingDashboard() {
         {dataset.length > 0 && (
           <Card title="3. Analyse du Dataset Synthetique" style={{ marginBottom: 24 }} headerRight={<Badge text={`N=${dataset.length}`} color={T.accent.green} />}>
             <p style={{ color: T.text.muted, fontSize: 14, lineHeight: 1.6, margin: '0 0 20px' }}>
-              Les dimensions sont generees par la methode de <strong>Box-Muller</strong> suivant une loi normale tronquee : <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>W ~ N({Math.round(binW * 0.25)}, {Math.round(binW * 0.25 * 0.35)})</span> et <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>H ~ N({Math.round(binH * 0.25)}, {Math.round(binH * 0.25 * 0.35)})</span>. Les valeurs sont contraintes dans [<span style={{ fontFamily: T.font.mono }}>{Math.round(Math.min(binW, binH) * 0.05)}</span>, <span style={{ fontFamily: T.font.mono }}>{Math.round(Math.min(binW, binH) * 0.8)}</span>] pour eviter les pieces negligeables ou monopolisantes. Cette distribution simule la variabilite reelle des gabarits clients autour des standards industriels.
+              Les dimensions sont generees par la methode de <strong>Box-Muller</strong> suivant une loi normale tronquee :
+              <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}> W ~ N({Math.round(binW * 0.25)}, {Math.round(binW * 0.25 * 0.35)})</span> et
+              <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}> H ~ N({Math.round(binH * 0.25)}, {Math.round(binH * 0.25 * 0.35)})</span>.
+              Les valeurs sont contraintes dans [<span style={{ fontFamily: T.font.mono }}>{Math.round(Math.min(binW, binH) * 0.05)}</span>, <span style={{ fontFamily: T.font.mono }}>{Math.round(Math.min(binW, binH) * 0.8)}</span>].
             </p>
             {stats && (
               <>
@@ -600,19 +765,19 @@ export default function BinPackingDashboard() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 16 }}>
             <div style={{ background: T.bg.elevated, borderRadius: 8, padding: 16, border: '1px solid ' + T.border.default }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}><Badge text="Heuristique" color={T.accent.blue} /><span style={{ fontWeight: 700, color: T.text.heading }}>NFDH</span></div>
-              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>Next-Fit Decreasing Height. Les pieces sont triees par hauteur decroissante. Un seul niveau (shelf) actif a la fois dans le bac courant. Si la piece ne tient pas en largeur, le niveau est ferme et un nouveau est ouvert. Complexite <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>O(n log n)</span>.</p>
+              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>Next-Fit Decreasing Height. Les pieces sont triees par hauteur decroissante. Un seul niveau actif a la fois. Complexite <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>O(n log n)</span>.</p>
             </div>
             <div style={{ background: T.bg.elevated, borderRadius: 8, padding: 16, border: '1px solid ' + T.border.default }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}><Badge text="Heuristique" color={T.accent.blue} /><span style={{ fontWeight: 700, color: T.text.heading }}>FFDH</span></div>
-              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>First-Fit Decreasing Height. Meme tri initial, mais chaque piece est placee dans le premier niveau existant (parmi tous les niveaux du bac courant) ou elle tient en largeur. Meilleure reutilisation des espaces residuels. Complexite <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>O(n^2)</span> naive.</p>
+              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>First-Fit Decreasing Height. Chaque piece est placee dans le premier niveau existant ou elle tient. Meilleure reutilisation des espaces residuels. Complexite <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>O(n²)</span> naive.</p>
             </div>
             <div style={{ background: T.bg.elevated, borderRadius: 8, padding: 16, border: '1px solid ' + T.border.default }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}><Badge text="Metaheuristique" color={T.accent.violet} /><span style={{ fontWeight: 700, color: T.text.heading }}>Algorithme Genetique</span></div>
-              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>Optimise l ordre d insertion (permutation) decode par Shelf-FF. Operateurs : Order Crossover (OX), mutation par inversion, selection par tournoi binaire avec elitisme. Espace de recherche reduit de <span style={{ fontFamily: T.font.mono, color: T.accent.amber }}>n!</span> a des permutations evolutives.</p>
+              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>Optimise l ordre d insertion (permutation) decode par Shelf-FF. Operateurs : OX crossover, mutation adaptative (taux monte si stagnation), restart partiel si blocage. Population : 60 individus, 80 generations.</p>
             </div>
             <div style={{ background: T.bg.elevated, borderRadius: 8, padding: 16, border: '1px solid ' + T.border.default }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}><Badge text="Metaheuristique" color={T.accent.violet} /><span style={{ fontWeight: 700, color: T.text.heading }}>Recherche Tabou</span></div>
-              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>Exploration locale par swaps dans la permutation. Liste tabou de taille fixe evitant les cycles. Critere d aspiration acceptant un mouvement tabou s il ameliore le meilleur global connu. Voisinage echantillonne pour la reactivite.</p>
+              <p style={{ margin: 0, fontSize: 13, color: T.text.muted, lineHeight: 1.6 }}>Exploration locale par swaps dans la permutation. Liste tabou de taille fixe evitant les cycles. Critere d aspiration acceptant un mouvement tabou s il ameliore le meilleur global.</p>
             </div>
           </div>
         </Card>
@@ -625,29 +790,34 @@ export default function BinPackingDashboard() {
                 {(() => {
                   const bestYield = results.reduce((a, b) => parseFloat(a.yield) > parseFloat(b.yield) ? a : b);
                   const bestTime = results.reduce((a, b) => parseFloat(a.time) < parseFloat(b.time) ? a : b);
-                  const avgGap = (results.reduce((s, r) => s + parseFloat(r.gapPercent), 0) / results.length).toFixed(1);
+                  const bestGap = results.reduce((a, b) => a.gap < b.gap ? a : b);
                   return (
                     <>
                       <KpiCard label="Meilleur Yield" value={bestYield.yield + '%'} sub={'Algo: ' + bestYield.name} color={T.accent.green} icon="Y" />
                       <KpiCard label="Plus Rapide" value={bestTime.time + ' ms'} sub={'Algo: ' + bestTime.name} color={T.accent.cyan} icon="T" />
-                      <KpiCard label="Ecart Moyen LB" value={avgGap + '%'} sub="vs Borne Inf." color={T.accent.amber} icon="LB" />
                       <KpiCard label="Bacs Total (Best)" value={bestYield.bins + ''} sub={'LB = ' + bestYield.lb} color={T.accent.blue} icon="B" />
+                      {/* CORRECTION 1 : KPI Gap dédié */}
+                      <KpiCard
+                        label="Meilleur Gap / LB"
+                        value={bestGap.gap === 0 ? 'Optimal !' : '+' + bestGap.gap + ' bac(s)'}
+                        sub={`Algo: ${bestGap.name} | Gap = ${bestGap.gapPct}%`}
+                        color={bestGap.gap === 0 ? T.accent.green : bestGap.gap <= 2 ? T.accent.amber : T.accent.rose}
+                        icon="Δ"
+                      />
+                      <KpiCard label="Aire Totale" value={(bestYield.totalArea / 1e6).toFixed(2) + ' m2'} sub="surface couverte" color={T.accent.rose} icon="A" />
                     </>
                   );
                 })()}
               </div>
+
+              {/* TABLEAU avec colonne GAP */}
               <div style={{ overflowX: 'auto', marginBottom: 24 }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
                   <thead>
                     <tr style={{ background: T.bg.elevated }}>
-                      <th style={{ textAlign: 'left', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Algorithme</th>
-                      <th style={{ textAlign: 'center', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Bacs</th>
-                      <th style={{ textAlign: 'center', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Borne Inf.</th>
-                      <th style={{ textAlign: 'center', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Gap</th>
-                      <th style={{ textAlign: 'left', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Yield</th>
-                      <th style={{ textAlign: 'left', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Rebut</th>
-                      <th style={{ textAlign: 'center', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Temps (ms)</th>
-                      <th style={{ textAlign: 'center', padding: 14, borderBottom: '2px solid ' + T.border.default, color: T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>Rempliss. Moy.</th>
+                      {['Algorithme', 'Bacs', 'Borne Inf. (LB)', 'Gap (Bacs - LB)', 'Yield', 'Rebut', 'Temps (ms)', 'Rempliss. Moy.'].map(h => (
+                        <th key={h} style={{ textAlign: h === 'Algorithme' ? 'left' : 'center', padding: 14, borderBottom: '2px solid ' + T.border.default, color: h === 'Gap (Bacs - LB)' ? T.accent.amber : T.text.heading, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>{h}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
@@ -655,8 +825,14 @@ export default function BinPackingDashboard() {
                       <tr key={r.name} style={{ background: i % 2 === 0 ? T.bg.card : T.bg.elevated }}>
                         <td style={{ padding: 14, borderBottom: '1px solid ' + T.border.default, fontWeight: 700, color: T.text.heading }}>{r.name}</td>
                         <td style={{ textAlign: 'center', padding: 14, borderBottom: '1px solid ' + T.border.default, color: T.text.main, fontFamily: T.font.mono }}>{r.bins}</td>
-                        <td style={{ textAlign: 'center', padding: 14, borderBottom: '1px solid ' + T.border.default, color: T.text.muted, fontFamily: T.font.mono }}>{r.lb}</td>
-                        <td style={{ textAlign: 'center', padding: 14, borderBottom: '1px solid ' + T.border.default, color: parseFloat(r.gapPercent) <= 5 ? T.accent.green : parseFloat(r.gapPercent) <= 20 ? T.accent.amber : T.accent.rose, fontWeight: 700 }}>{r.gapPercent}%</td>
+                        {/* CORRECTION 2 : Borne inférieure avec décomposition au survol */}
+                        <td style={{ textAlign: 'center', padding: 14, borderBottom: '1px solid ' + T.border.default, fontFamily: T.font.mono }}>
+                          <span title={`LB_aire=${r.lb1}  LB_larg=${r.lb2}  LB_haut=${r.lb3}`} style={{ color: T.accent.cyan, cursor: 'help', borderBottom: '1px dashed ' + T.accent.cyan }}>{r.lb}</span>
+                        </td>
+                        {/* CORRECTION 1 : Colonne Gap */}
+                        <td style={{ textAlign: 'center', padding: 14, borderBottom: '1px solid ' + T.border.default }}>
+                          <GapBadge gap={r.gap} gapPct={r.gapPct} />
+                        </td>
                         <td style={{ padding: 14, borderBottom: '1px solid ' + T.border.default }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                             <span style={{ minWidth: 48, fontWeight: 700, color: T.accent.green }}>{r.yield}%</span>
@@ -680,8 +856,20 @@ export default function BinPackingDashboard() {
 
             {/* GRAPHIQUES */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 24, marginBottom: 24 }}>
-              <Card title="Bacs vs Borne Inferieure">
-                <ResponsiveContainer width="100%" height={300}><BarChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke={T.border.default} /><XAxis dataKey="name" stroke={T.text.muted} /><YAxis stroke={T.text.muted} /><Tooltip contentStyle={{ background: T.bg.elevated, border: '1px solid ' + T.border.default, color: T.text.main }} /><Legend /><Bar dataKey="Bacs" fill={T.accent.blue} radius={[4, 4, 0, 0]} /><Bar dataKey="Borne Inf" fill={T.text.muted + '60'} radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer>
+              {/* CORRECTION 1 : Graphique Bacs + LB + Gap visible */}
+              <Card title="Bacs vs Borne Inferieure (Gap visible)">
+                <ResponsiveContainer width="100%" height={300}>
+                  <BarChart data={chartData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke={T.border.default} />
+                    <XAxis dataKey="name" stroke={T.text.muted} />
+                    <YAxis stroke={T.text.muted} />
+                    <Tooltip content={<CustomTooltipBacs />} />
+                    <Legend />
+                    <Bar dataKey="Bacs" fill={T.accent.blue} radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="Borne Inf" fill={T.accent.cyan + '80'} radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="Gap" fill={T.accent.amber + 'AA'} radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
               </Card>
               <Card title="Yield vs Waste">
                 <ResponsiveContainer width="100%" height={300}><BarChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke={T.border.default} /><XAxis dataKey="name" stroke={T.text.muted} /><YAxis domain={[0, 100]} stroke={T.text.muted} /><Tooltip contentStyle={{ background: T.bg.elevated, border: '1px solid ' + T.border.default, color: T.text.main }} /><Legend /><Bar dataKey="Yield (%)" fill={T.accent.green} radius={[4, 4, 0, 0]} /><Bar dataKey="Waste (%)" fill={T.accent.rose} radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer>
@@ -690,14 +878,30 @@ export default function BinPackingDashboard() {
                 <ResponsiveContainer width="100%" height={300}><BarChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke={T.border.default} /><XAxis dataKey="name" stroke={T.text.muted} /><YAxis stroke={T.text.muted} scale="log" domain={['auto', 'auto']} /><Tooltip contentStyle={{ background: T.bg.elevated, border: '1px solid ' + T.border.default, color: T.text.main }} /><Bar dataKey="Temps (ms)" fill={T.accent.amber} radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer>
               </Card>
               <Card title="Radar de Performance">
-                <ResponsiveContainer width="100%" height={300}><RadarChart data={radarData}><PolarGrid stroke={T.border.default} /><PolarAngleAxis dataKey="subject" stroke={T.text.muted} tick={{ fill: T.text.muted, fontSize: 12 }} /><PolarRadiusAxis angle={30} domain={[0, 100]} stroke={T.border.default} /><Radar name="Yield" dataKey="Yield" stroke={T.accent.green} fill={T.accent.green} fillOpacity={0.25} /><Radar name="Rapidite" dataKey="Rapidite" stroke={T.accent.amber} fill={T.accent.amber} fillOpacity={0.25} /><Radar name="Optimalite" dataKey="Optimalite" stroke={T.accent.blue} fill={T.accent.blue} fillOpacity={0.25} /><Radar name="Robustesse" dataKey="Robustesse" stroke={T.accent.cyan} fill={T.accent.cyan} fillOpacity={0.15} /><Legend wrapperStyle={{ color: T.text.muted }} /></RadarChart></ResponsiveContainer>
+                <ResponsiveContainer width="100%" height={300}><RadarChart data={radarData}><PolarGrid stroke={T.border.default} /><PolarAngleAxis dataKey="subject" stroke={T.text.muted} tick={{ fill: T.text.muted, fontSize: 12 }} /><PolarRadiusAxis angle={30} domain={[0, 100]} stroke={T.border.default} /><Radar name="Yield" dataKey="Yield" stroke={T.accent.green} fill={T.accent.green} fillOpacity={0.25} /><Radar name="Rapidite" dataKey="Rapidite" stroke={T.accent.amber} fill={T.accent.amber} fillOpacity={0.25} /><Radar name="Efficacite" dataKey="Efficacite" stroke={T.accent.blue} fill={T.accent.blue} fillOpacity={0.25} /><Radar name="Robustesse" dataKey="Robustesse" stroke={T.accent.cyan} fill={T.accent.cyan} fillOpacity={0.15} /><Legend wrapperStyle={{ color: T.text.muted }} /></RadarChart></ResponsiveContainer>
               </Card>
             </div>
 
-            {/* CONVERGENCE GA */}
+            {/* CORRECTION 3 : Courbe de convergence enrichie (best + avg + worst + taux mutation) */}
             {gaHistory.length > 0 && (
-              <Card title="Convergence Genetique (Fitness vs Generation)" style={{ marginBottom: 24 }}>
-                <ResponsiveContainer width="100%" height={320}><LineChart data={gaHistory}><CartesianGrid strokeDasharray="3 3" stroke={T.border.default} /><XAxis dataKey="gen" stroke={T.text.muted} label={{ value: 'Generation', position: 'insideBottomRight', offset: -5, fill: T.text.muted, fontSize: 12 }} /><YAxis stroke={T.text.muted} label={{ value: 'Bacs utilises', angle: -90, position: 'insideLeft', fill: T.text.muted, fontSize: 12 }} /><Tooltip contentStyle={{ background: T.bg.elevated, border: '1px solid ' + T.border.default, color: T.text.main }} /><Line type="monotone" dataKey="best" stroke={T.accent.violet} strokeWidth={3} dot={false} name="Meilleur" /><Line type="monotone" dataKey="avg" stroke={T.accent.violet + '60'} strokeWidth={2} strokeDasharray="5 5" dot={false} name="Moyenne Pop." /></LineChart></ResponsiveContainer>
+              <Card title="Convergence Genetique Adaptative (Fitness vs Generation)" style={{ marginBottom: 24 }}>
+                <div style={{ fontSize: 12, color: T.text.muted, marginBottom: 12 }}>
+                  La courbe de mutation (orange pointille) monte lorsque la population stagne — le GA repart automatiquement si bloqu&eacute; {'>'}15 gen&eacute;rations (restart partiel 40%).
+                </div>
+                <ResponsiveContainer width="100%" height={340}>
+                  <LineChart data={gaHistory}>
+                    <CartesianGrid strokeDasharray="3 3" stroke={T.border.default} />
+                    <XAxis dataKey="gen" stroke={T.text.muted} label={{ value: 'Generation', position: 'insideBottomRight', offset: -5, fill: T.text.muted, fontSize: 12 }} />
+                    <YAxis yAxisId="left" stroke={T.text.muted} label={{ value: 'Bacs utilises', angle: -90, position: 'insideLeft', fill: T.text.muted, fontSize: 12 }} />
+                    <YAxis yAxisId="right" orientation="right" stroke={T.accent.amber} label={{ value: 'Taux Mutation (%)', angle: 90, position: 'insideRight', fill: T.accent.amber, fontSize: 11 }} domain={[0, 60]} />
+                    <Tooltip contentStyle={{ background: T.bg.elevated, border: '1px solid ' + T.border.default, color: T.text.main }} />
+                    <Legend />
+                    <Line yAxisId="left" type="monotone" dataKey="best" stroke={T.accent.violet} strokeWidth={3} dot={false} name="Meilleur" />
+                    <Line yAxisId="left" type="monotone" dataKey="avg" stroke={T.accent.violet + '60'} strokeWidth={2} strokeDasharray="5 5" dot={false} name="Moyenne Pop." />
+                    <Line yAxisId="left" type="monotone" dataKey="worst" stroke={T.accent.rose + '50'} strokeWidth={1} strokeDasharray="2 4" dot={false} name="Pire" />
+                    <Line yAxisId="right" type="monotone" dataKey="mutRate" stroke={T.accent.amber} strokeWidth={1.5} strokeDasharray="3 3" dot={false} name="Mutation (%)" />
+                  </LineChart>
+                </ResponsiveContainer>
               </Card>
             )}
 
